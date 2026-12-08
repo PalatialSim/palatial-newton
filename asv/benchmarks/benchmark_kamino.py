@@ -337,7 +337,7 @@ class DRLegsBenchmarkWorkload:
         self.solver = DRLegsBenchmarkWorkload.create_solver(self.model, self.sim_dt)
         self.solver.reset(state=self.state_0)
 
-        self._world_reset_mask = wp.zeros(world_count, dtype=wp.bool, device=self.model.device)
+        self._world_reset_mask = wp.zeros(world_count + 1, dtype=wp.bool, device=self.model.device)
         self._reset_config = newton.solvers.SolverKamino.ResetConfig.to_default()
 
         if self.viewer is not None:
@@ -520,7 +520,6 @@ class DRLegsBenchmarkWorkload:
         config.constraints.alpha = 0.1
         config.padmm.primal_tolerance = 1e-4
         config.padmm.dual_tolerance = 1e-4
-        config.padmm.compl_tolerance = 1e-4
         config.padmm.max_iterations = 200
         config.padmm.eta = 1e-5
         config.padmm.rho_0 = 0.05
