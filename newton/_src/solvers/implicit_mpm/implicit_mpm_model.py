@@ -126,6 +126,20 @@ def _get_shape_mesh(
         )
         return mesh
 
+    elif geo_type == newton.GeoType.ELLIPSOID:
+        if len(geo_scale) == 1:
+            radii = (geo_scale[0],) * 3
+        else:
+            radii = tuple(geo_scale[:3])
+        return newton.Mesh.create_ellipsoid(
+            radii[0],
+            radii[1],
+            radii[2],
+            compute_normals=False,
+            compute_uvs=False,
+            compute_inertia=False,
+        )
+
     elif geo_type == newton.GeoType.CAPSULE:
         radius, half_height = geo_scale[:2]
         mesh = newton.Mesh.create_capsule(
@@ -192,6 +206,14 @@ def _apply_shape_transforms(
     shape_transform = shape_transforms[shape_id]
     p = wp.transform_point(shape_transform, p)
     points[v] = p
+
+
+@wp.kernel
+def _refresh_collider_body_mass(
+    body_flags: wp.array[wp.int32], body_mass: wp.array[float], collider_body_mass: wp.array[float]
+):
+    body = wp.tid()
+    collider_body_mass[body] = 0.0 if body_flags[body] & newton.BodyFlags.KINEMATIC else body_mass[body]
 
 
 @wp.kernel
@@ -263,28 +285,38 @@ def _get_body_collision_shapes(model: newton.Model, body_index: int):
     return body_shape_ids[(shape_flags[body_shape_ids] & newton.ShapeFlags.COLLIDE_PARTICLES) > 0]
 
 
-def _get_shape_collision_materials(model: newton.Model, shape_ids: list[int]):
-    """Returns the collision materials from the model for a list of shapes"""
-    thicknesses = model.shape_margin.numpy()[shape_ids]
-    friction = model.shape_material_mu.numpy()[shape_ids]
+def _get_shape_collision_materials(model: newton.Model):
+    """Resolve all shape materials once for collider setup."""
+    thicknesses = model.shape_margin.numpy()
+    friction = model.shape_material_mu.numpy()
     if model.shape_material_friction_mode is not None:
-        frictionless = model.shape_material_friction_mode.numpy()[shape_ids] == int(newton.ShapeFrictionMode.NONE)
+        frictionless = model.shape_material_friction_mode.numpy() == int(newton.ShapeFrictionMode.NONE)
         friction = np.where(frictionless, 0.0, friction)
 
-    # Adhesion and projection threshold are optional ``mpm:*`` shape attributes
+    # MPM shape attributes override the corresponding rigid contact properties when provided.
     mpm_attributes = getattr(model, "mpm", None)
+    shape_margin = getattr(mpm_attributes, "collider_margin", None)
+    if shape_margin is not None:
+        mpm_margin = shape_margin.numpy()
+        thicknesses = np.where(mpm_margin >= 0.0, mpm_margin, thicknesses)
+
+    shape_friction = getattr(mpm_attributes, "collider_friction", None)
+    if shape_friction is not None:
+        mpm_friction = shape_friction.numpy()
+        friction = np.where(mpm_friction >= 0.0, mpm_friction, friction)
+
     shape_adhesion = getattr(mpm_attributes, "collider_adhesion", None)
     if shape_adhesion is None:
-        adhesion = np.full(len(shape_ids), _DEFAULT_ADHESION)
+        adhesion = np.full(model.shape_count, _DEFAULT_ADHESION)
     else:
-        adhesion = shape_adhesion.numpy()[shape_ids]
+        adhesion = shape_adhesion.numpy()
 
     # A negative value selects the solver default, which scales with the voxel size
     shape_projection_threshold = getattr(mpm_attributes, "collider_projection_threshold", None)
     if shape_projection_threshold is None:
-        projection_threshold = np.full(len(shape_ids), -1.0)
+        projection_threshold = np.full(model.shape_count, -1.0)
     else:
-        projection_threshold = shape_projection_threshold.numpy()[shape_ids]
+        projection_threshold = shape_projection_threshold.numpy()
 
     return thicknesses, friction, adhesion, projection_threshold
 
@@ -401,6 +433,7 @@ class ImplicitMPMModel:
         self.collider_body_mass = None
         self.collider_body_inv_inertia = None
         self.collider_body_q = None
+        self.collider_body_world = None
         self.deformable_collider_vertex_ranges: list[tuple[int, int, int]] = []
 
         self.enable_compliance = bool(options.enable_compliance)
@@ -534,6 +567,17 @@ class ImplicitMPMModel:
             if collider_particle_ids_np.size:
                 is_collider_particle[collider_particle_ids_np] = 1
         self._is_collider_particle.assign(is_collider_particle)
+
+    def refresh_collider_body_mass(self):
+        """Refresh the masked copy after the model's body masses change, including proxy overrides."""
+        if self._uses_masked_body_mass:
+            wp.launch(
+                _refresh_collider_body_mass,
+                dim=self.model.body_count,
+                inputs=[self.model.body_flags, self.model.body_mass],
+                outputs=[self.collider_body_mass],
+                device=self.model.device,
+            )
 
     def notify_collider_changed(self, body_mass: np.ndarray | None = None):
         """Refresh cached extrema for collider parameters.
@@ -817,6 +861,7 @@ class ImplicitMPMModel:
         if body_com is None:
             body_com = model.body_com
         body_mass_is_explicit = body_mass is not None
+        uses_masked_body_mass = False
         if body_mass is None:
             body_mass = model.body_mass
         if body_inv_inertia is None:
@@ -828,7 +873,11 @@ class ImplicitMPMModel:
         if not body_mass_is_explicit and model.body_flags is not None:
             body_flags = model.body_flags.numpy()
             kinematic_bodies = (body_flags & int(newton.BodyFlags.KINEMATIC)) != 0
-            if np.any(kinematic_bodies & (effective_body_mass != 0.0)):
+            # We only refresh masked masses for the solver's own proxies. Keep external arrays shared when possible.
+            if model is not self.model:
+                kinematic_bodies &= effective_body_mass != 0.0
+            if np.any(kinematic_bodies):
+                uses_masked_body_mass = model is self.model
                 effective_body_mass[kinematic_bodies] = 0.0
                 body_mass = wp.array(effective_body_mass, dtype=body_mass.dtype, device=body_mass.device)
         if self._separate_worlds:
@@ -895,12 +944,14 @@ class ImplicitMPMModel:
                 collider_projection_threshold[collider_id],
             )
 
+        if any(body_id is not None for body_id in collider_body_ids):
+            shape_materials = _get_shape_collision_materials(model)
         for collider_id, body_id in enumerate(collider_body_ids):
             if body_id is not None:
                 shape_count = len(collider_shapes[collider_id])
                 for material_id, shape_margin, shape_friction, shape_adhesion, shape_projection_threshold in zip(
                     collider_material_ids[collider_id][:shape_count],
-                    *_get_shape_collision_materials(model, collider_shapes[collider_id]),
+                    *(values[collider_shapes[collider_id]] for values in shape_materials),
                     strict=True,
                 ):
                     # use material from shapes as default
@@ -1038,7 +1089,7 @@ class ImplicitMPMModel:
             self.collider.collider_body_index = wp.array(packed_body_ids, dtype=int)
             self.collider.collider_particle_offsets = wp.array(collider_particle_offsets, dtype=int)
             self.collider.collider_particle_ids = wp.array(flat_collider_particle_ids, dtype=int)
-            self.collider.collider_mesh = wp.array([collider.id for collider in collider_meshes], dtype=wp.uint64)
+            self.collider.collider_mesh = wp.array([collider.id for collider in collider_meshes], dtype=wp.handle)
             # Custom meshes keep the average-normal sign unless built with winding-number support
             self.collider.collider_winding_number = wp.array(
                 [
@@ -1066,9 +1117,16 @@ class ImplicitMPMModel:
         self.collider_face_ranges = list(zip(collider_face_offsets, collider_face_counts, strict=True))
         self.collider_material_ranges = [(ids[0], len(ids)) for ids in collider_material_ids]
         self.collider.body_com = body_com
+        self._uses_masked_body_mass = uses_masked_body_mass
         self.collider_body_mass = body_mass
         self.collider_body_inv_inertia = body_inv_inertia
         self.collider_body_q = body_q
+        # External shared-grid colliders are global in the solver world namespace.
+        self.collider_body_world = (
+            wp.full(model.body_count, -1, dtype=int, device=model.device)
+            if model is not self.model and not self._separate_worlds
+            else model.body_world
+        )
         self._collider_meshes = collider_meshes  # Keep a ref so that meshes are not garbage collected
         self.deformable_collider_vertex_ranges = [
             (collider_id, collider_particle_offsets[collider_id], collider_particle_offsets[collider_id + 1])

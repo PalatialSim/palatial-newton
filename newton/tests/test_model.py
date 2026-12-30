@@ -24,6 +24,7 @@ import newton
 import newton.utils
 from newton import ModelBuilder, NewtonDeprecationWarning
 from newton._src.geometry.utils import transform_points
+from newton._src.sim.builder import _ARRAY_BACKED_ATTRIBUTE_DTYPES, _ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY
 from newton._src.solvers.coupled.model_view import ModelView
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
 from newton._src.viewer.viewer_file import depointer_as_key, pointer_as_key, transfer_to_model
@@ -338,6 +339,237 @@ class TestModelAttributeSpecs(unittest.TestCase):
             with self.subTest(attribute=name):
                 self.assertEqual(model.get_attribute_frequency(name), expected_frequency)
 
+    def test_finalize_converts_array_backed_attributes(self):
+        """Finalize array-backed attributes to their dtypes, with gradients only for differentiable ones."""
+        builder = ModelBuilder()
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 1.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+            add_springs=True,
+        )
+        builder.add_soft_grid(
+            pos=wp.vec3(1.0, 0.0, 1.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=1,
+            dim_y=1,
+            dim_z=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            cell_z=0.1,
+            density=100.0,
+            k_mu=1.0e3,
+            k_lambda=1.0e3,
+            k_damp=0.0,
+        )
+        body = builder.add_link()
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        joint = builder.add_joint_revolute(-1, body, axis=(0.0, 1.0, 0.0))
+        builder.add_articulation([joint])
+        builder.add_rod_material()
+        model = builder.finalize(device="cpu", requires_grad=True)
+
+        conversions = {
+            name: (dtype, differentiable)
+            for entries in _ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY.values()
+            for name, dtype, differentiable in entries
+        }
+        self.assertEqual(set(conversions), set(_ARRAY_BACKED_ATTRIBUTE_DTYPES))
+        for name, (dtype, differentiable) in conversions.items():
+            with self.subTest(attribute=name):
+                array = getattr(model, name)
+                self.assertIsNotNone(array)
+                self.assertEqual(array.dtype, dtype)
+                self.assertEqual(array.requires_grad, differentiable)
+        # Display colors opt out of gradients.
+        for name in ("shape_color", "tri_opacity"):
+            self.assertFalse(getattr(model, name).requires_grad)
+        self.assertTrue(model.body_q.requires_grad)
+        self.assertFalse(model.joint_parent.requires_grad)
+
+
+class TestMergeNegativeCollisionGroups(unittest.TestCase):
+    @staticmethod
+    def _negative_group_source(groups=(-1, -2, 1, 0), compiled=(True, True, True, True)) -> ModelBuilder:
+        """Build one sphere per group, marking ``compiled`` shapes as compiled by ``add_mjcf``."""
+        source = ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(source)
+        for group, is_compiled in zip(groups, compiled, strict=True):
+            source.add_shape_sphere(
+                source.add_body(),
+                radius=0.1,
+                cfg=ModelBuilder.ShapeConfig(collision_group=group),
+                custom_attributes={"mujoco:compiled_collision_group": group} if is_compiled else None,
+            )
+        return source
+
+    def test_add_builder_keeps_negative_collision_groups_distinct(self):
+        """Renumber negative groups of copies merged into one world so they stay distinct."""
+        source = self._negative_group_source()
+
+        builder = ModelBuilder()
+        builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.add_builder(source)
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group, [-1, -3, -2, 1, 0, -4, -5, 1, 0])
+
+        # Copies in one world get the same groups as repeated add_builder calls.
+        replicated = ModelBuilder()
+        replicated.add_shape_sphere(replicated.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        replicated.replicate(source, 2, separate_worlds=False)
+        self.assertEqual(replicated.shape_collision_group, builder.shape_collision_group)
+
+    def test_add_world_keeps_negative_collision_groups_per_world(self):
+        """Keep negative groups of copies in separate worlds unless global shapes use them."""
+        source = self._negative_group_source()
+
+        # Copies in separate worlds cannot collide, so they keep the source groups.
+        builder = ModelBuilder()
+        builder.replicate(source, 2)
+        builder.add_world(source)
+        self.assertEqual(builder.shape_collision_group, [-1, -2, 1, 0] * 3)
+
+        # Global shapes collide with every world, so world copies avoid their groups.
+        builder = ModelBuilder()
+        builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.replicate(source, 2)
+        self.assertEqual(builder.shape_collision_group, [-1, -3, -2, 1, 0, -3, -2, 1, 0])
+
+        # A global copy avoids the groups of every world.
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group[-4:], [-4, -5, 1, 0])
+
+    def test_add_builder_renumbers_only_clashing_negative_collision_groups(self):
+        """Move only clashing negative groups, to the smallest unused IDs."""
+        source = self._negative_group_source((-1, -1000), (True, True))
+
+        builder = ModelBuilder()
+        builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-5))
+        # Nothing in scope uses -1 or -1000 yet, so the first copy keeps them.
+        builder.add_builder(source)
+        # Clashing groups take the smallest unused IDs instead of growing with each copy.
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group, [-5, -1, -1000, -2, -3])
+
+        # Shapes added between merges count as used.
+        builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-4))
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group[-2:], [-6, -7])
+
+        # Groups written in place count as used.
+        builder.shape_collision_group[0] = -8
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group[-2:], [-5, -9])
+
+    def test_merge_keeps_hand_set_negative_collision_groups(self):
+        """Keep negative groups assigned by hand and renumber only groups compiled by add_mjcf."""
+        source = self._negative_group_source((-1, -2), (False, True))
+
+        def destination():
+            builder = ModelBuilder()
+            builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+            return builder
+
+        builder = destination()
+        builder.add_builder(source)
+        builder.add_builder(source)
+        # The hand-set -1 stays shared with the ground and between copies; the compiled -2 moves.
+        self.assertEqual(builder.shape_collision_group, [-1, -1, -2, -1, -3])
+
+        replicated = destination()
+        replicated.replicate(source, 2, separate_worlds=False)
+        self.assertEqual(replicated.shape_collision_group, builder.shape_collision_group)
+
+        # A group that also contains a hand-set shape is treated as hand-set.
+        mixed = self._negative_group_source((-1, -1, -2), (True, False, True))
+        builder = ModelBuilder()
+        builder.add_builder(mixed)
+        builder.add_builder(mixed)
+        self.assertEqual(builder.shape_collision_group, [-1, -1, -2, -1, -1, -3])
+
+    def test_merge_keeps_negative_collision_groups_set_on_imported_shapes(self):
+        """Keep a negative group assigned by hand to a shape imported with add_mjcf."""
+        part = ModelBuilder()
+        part.add_mjcf(
+            """<mujoco><worldbody><body name="wheel" pos="0 0 0.1"><freejoint/>
+            <geom name="wheel" type="sphere" size="0.1"/></body></worldbody></mujoco>"""
+        )
+        # The wheel shares the ground's group, so it must not touch the ground.
+        part.shape_collision_group[0] = -1
+
+        builder = ModelBuilder()
+        builder.add_ground_plane(cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.replicate(part, 2)
+        self.assertEqual(builder.shape_collision_group, [-1, -1, -1])
+        model = builder.finalize(device="cpu")
+        self.assertFalse(any(0 in (int(a), int(b)) for a, b in model.shape_contact_pairs.numpy()))
+
+        # A group renumbered by a merge still counts as compiled when the result is merged again.
+        source = self._negative_group_source((-1,), (True,))
+        builder = ModelBuilder()
+        builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group, [-1, -2])
+        twice = ModelBuilder()
+        twice.add_builder(builder)
+        twice.add_builder(builder)
+        self.assertEqual(twice.shape_collision_group, [-1, -2, -1, -3])
+
+    def test_add_builder_into_itself_renumbers_compiled_negative_collision_groups(self):
+        """Read the source groups from before the merge when a builder is merged into itself."""
+        builder = ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        for group, is_compiled in ((-1, True), (-2, False)):
+            builder.add_shape_sphere(
+                -1,
+                radius=0.1,
+                cfg=ModelBuilder.ShapeConfig(collision_group=group),
+                custom_attributes={"mujoco:compiled_collision_group": group} if is_compiled else None,
+            )
+        builder.add_builder(builder)
+        # The compiled -1 moves away from the original; the hand-set -2 stays shared.
+        self.assertEqual(builder.shape_collision_group, [-1, -2, -3, -2])
+
+    def test_merged_builders_keep_negative_collision_groups_distinct(self):
+        """Assets merged with add_builder collide like assets imported into one builder."""
+        chain = """<mujoco><worldbody><body name="base" pos="{x} 0 0.5"><freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" contype="{contype}" conaffinity="{conaffinity}"/>
+            <body name="link" pos="0.2 0 0"><joint type="hinge" axis="0 0 1"/>
+            <geom type="box" size="0.05 0.05 0.05" contype="{contype}" conaffinity="{conaffinity}"/>
+            <body name="tip" pos="0.2 0 0"><joint type="hinge" axis="0 0 1"/>
+            <geom type="box" size="0.05 0.05 0.05" contype="{contype}" conaffinity="{conaffinity}"/>
+            </body></body></body></worldbody></mujoco>"""
+        assets = (
+            chain.format(x=0.0, contype=2, conaffinity=1),
+            chain.format(x=1.0, contype=1, conaffinity=2),
+        )
+
+        def cross_asset_pairs(builder):
+            model = builder.finalize(device="cpu")
+            pairs = {(int(a), int(b)) for a, b in model.shape_contact_pairs.numpy() if (a < 3) != (b < 3)}
+            return pairs, model.shape_collision_group.numpy().tolist()
+
+        imported = newton.ModelBuilder()
+        merged = newton.ModelBuilder()
+        for asset in assets:
+            imported.add_mjcf(asset)
+            part = newton.ModelBuilder()
+            part.add_mjcf(asset)
+            merged.add_builder(part)
+
+        imported_pairs, imported_groups = cross_asset_pairs(imported)
+        merged_pairs, merged_groups = cross_asset_pairs(merged)
+        self.assertEqual(imported_groups, [-1, -1, -1, -2, -2, -2])
+        self.assertEqual(merged_groups, imported_groups)
+        self.assertEqual(len(imported_pairs), 9)
+        self.assertEqual(merged_pairs, imported_pairs)
+
 
 class TestParallelJointWarning(unittest.TestCase):
     """Warn on parallel joints between the same pair of bodies."""
@@ -384,9 +616,10 @@ class TestModelBuilderBvhConstructor(unittest.TestCase):
         builder.default_bvh_cfg.shape_constructor = "lbvh"
         builder.default_bvh_cfg.shape_flags = newton.ShapeFlags.VISIBLE | newton.ShapeFlags.COLLIDE_SHAPES
 
+        # A closed mesh needs no open-edge sweep, which would query the mocked Warp mesh.
         mesh = newton.Mesh(
-            vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
-            indices=np.array([0, 1, 2], dtype=np.int32),
+            vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+            indices=np.array([0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2], dtype=np.int32),
             compute_inertia=False,
         )
         gaussian = newton.Gaussian(positions=np.zeros((1, 3), dtype=np.float32))
@@ -749,6 +982,46 @@ class TestModelMesh(unittest.TestCase):
         finalize_b.assert_not_called()
         shape_source_ptr = model.shape_source_ptr.numpy()
         self.assertEqual(shape_source_ptr[0], shape_source_ptr[1])
+
+    def test_finalize_mesh_bounds_follow_scale_and_geometry_changes(self):
+        """Preserve signed instance bounds after changing shared mesh geometry."""
+        mesh = newton.Mesh.create_box(1.0, 0.5, 0.25, duplicate_vertices=False, compute_inertia=False)
+        mesh.vertices = mesh.vertices + np.array([2.0, 3.0, 4.0], dtype=np.float32)
+        builder = ModelBuilder()
+        scales = ((1.0, 2.0, 3.0), (-2.0, 1.0, -0.5), (0.5, -3.0, 2.0))
+        for add in (builder.add_shape_mesh, builder.add_shape_convex_hull):
+            for scale in scales:
+                add(body=-1, mesh=mesh, scale=scale)
+
+        for change in ("initial", "replace", "in_place"):
+            with self.subTest(change=change):
+                if change == "replace":
+                    mesh.vertices = mesh.vertices + np.array([0.5, -1.0, 2.0], dtype=np.float32)
+                elif change == "in_place":
+                    mesh.vertices[:] += np.array([-2.0, 0.25, 1.0], dtype=np.float32)
+                    mesh.invalidate_cache()
+                model = builder.finalize(device="cpu")
+                lower, upper = [], []
+                for scale in scales * 2:
+                    vertices = mesh.vertices * np.asarray(scale)
+                    lower.append(vertices.min(axis=0))
+                    upper.append(vertices.max(axis=0))
+                np.testing.assert_allclose(model.shape_collision_aabb_lower.numpy(), lower, atol=1e-6)
+                np.testing.assert_allclose(model.shape_collision_aabb_upper.numpy(), upper, atol=1e-6)
+                # Scaling a box preserves both its flat face diagonals and sharp edges.
+                # All instances should reference a single triangle mask in device storage.
+                offsets = model._shape_support_data.numpy()[: len(scales), 2]
+                self.assertGreaterEqual(offsets[0], 0)
+                np.testing.assert_array_equal(offsets, offsets[0])
+                center = mesh.vertices.mean(axis=0)
+                # The cache stores unscaled mesh-space centroids; the collision
+                # pipeline applies the live shape scale when it prepares the
+                # narrow-phase geometry, so rescaling a hull keeps the seed inside.
+                np.testing.assert_allclose(
+                    model._shape_interior_point.numpy()[len(scales) :],
+                    [center] * len(scales),
+                    atol=1e-6,
+                )
 
     def test_finalize_deduplicates_convex_collision_vertices(self):
         """Deduplicate exact convex vertices in the finalized collision mesh."""
@@ -1527,15 +1800,19 @@ class TestModelMesh(unittest.TestCase):
 
     @requires("scipy")
     def test_mesh_approximation_empty_convex_decomposition_reaches_bounding_box_fallback(self):
-        """Reach the bounding-box fallback when an empty decomposition is followed by a hull failure."""
+        """Recover an oriented box when a failed remesh can still be bounded by an unrestricted hull."""
 
-        mesh = newton.Mesh.create_box(
+        box = newton.Mesh.create_box(
             1.0,
+            2.0,
+            3.0,
             duplicate_vertices=False,
             compute_normals=False,
             compute_uvs=False,
             compute_inertia=False,
         )
+        pose = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi / 4.0))
+        mesh = newton.Mesh(transform_points(box.vertices, pose), box.indices, compute_inertia=False)
         for method in ("coacd", "vhacd"):
             with self.subTest(method=method):
                 builder = ModelBuilder()
@@ -1555,6 +1832,7 @@ class TestModelMesh(unittest.TestCase):
                 self.assertEqual(remeshed, {shape})
                 self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
                 self.assertIsNone(builder.shape_source[shape])
+                np.testing.assert_allclose(np.sort(builder.shape_scale[shape]), [1.0, 2.0, 3.0], rtol=1e-5)
 
     @requires("scipy")
     def test_mesh_approximation_ignores_non_mesh_shapes(self):
@@ -1575,7 +1853,33 @@ class TestModelMesh(unittest.TestCase):
         self.assertEqual(builder.shape_type[mesh_shape], newton.GeoType.BOX)
 
     @requires("scipy")
+    def test_bounding_box_approximation_of_shared_meshes(self):
+        """Shapes sharing a mesh get the same boxes as shapes approximated one at a time."""
+        mesh = newton.Mesh.create_cylinder(0.2, 0.5, compute_inertia=False)
+        scales = ((1.0, 1.0, 1.0), (1.0, 2.0, 0.5), (1.0, 1.0, 1.0), (1.0, 2.0, 0.5))
+        xforms = [wp.transform(wp.vec3(float(i), 0.0, 0.0), wp.quat_rpy(0.1 * i, 0.2, 0.3)) for i in range(4)]
+
+        def build():
+            builder = ModelBuilder()
+            return builder, [
+                builder.add_shape_mesh(body=-1, mesh=mesh, xform=xform, scale=scale)
+                for xform, scale in zip(xforms, scales, strict=True)
+            ]
+
+        shared, shapes = build()
+        self.assertEqual(shared.approximate_meshes(method="bounding_box", shape_indices=shapes), set(shapes))
+        separate, _ = build()
+        for shape in shapes:
+            separate.approximate_meshes(method="bounding_box", shape_indices=[shape])
+        for shape in shapes:
+            self.assertEqual(shared.shape_type[shape], newton.GeoType.BOX)
+            np.testing.assert_array_equal(np.asarray(shared.shape_scale[shape]), separate.shape_scale[shape])
+            np.testing.assert_array_equal(np.asarray(shared.shape_transform[shape]), separate.shape_transform[shape])
+        self.assertIsNot(shared.shape_scale[0], shared.shape_scale[2])
+
+    @requires("scipy")
     def test_mesh_approximation_convex_hull_failure_falls_back_to_bounding_box(self):
+        """Fall back to a bounding box when convex hull construction fails."""
         builder = ModelBuilder()
         box = newton.Mesh.create_box(
             1.0, 1.0, 1.0, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
@@ -1589,6 +1893,39 @@ class TestModelMesh(unittest.TestCase):
             builder.approximate_meshes(method="convex_hull", shape_indices=[shape])
         self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
         self.assertIsNone(builder.shape_source[shape])
+
+    def test_mesh_approximation_falls_back_to_bounding_box_without_scipy(self):
+        """Bound the scaled vertices when both remeshing and the oriented fit lack a backend."""
+        box = newton.Mesh.create_box(
+            1.0, 1.0, 1.0, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+        )
+        builder = ModelBuilder()
+        with (
+            patch_sys_module("scipy.spatial", None),
+            patch_sys_module("fast_simplification", None),
+            patch_sys_module("alphashape", None),
+        ):
+            shape = builder.add_shape_mesh(body=-1, mesh=box)
+            with self.assertRaises(ModuleNotFoundError):
+                builder.approximate_meshes("bounding_box", shape_indices=[shape])
+
+            for method in ("convex_hull", "quadratic", "alphashape"):
+                with self.subTest(method=method):
+                    shape = builder.add_shape_mesh(body=-1, mesh=box, scale=(2.0, 3.0, 4.0))
+                    with self.assertRaisesRegex(RuntimeError, method):
+                        builder.approximate_meshes(method, shape_indices=[shape], raise_on_failure=True)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonWarning)
+                        remeshed = builder.approximate_meshes(method, shape_indices=[shape])
+                    self.assertEqual([w.category for w in caught], [newton.NewtonWarning] * 2)
+                    self.assertIn("Falling back to bounding_box", str(caught[0].message))
+                    self.assertRegex(str(caught[1].message), r"convex hull.*scipy\.spatial.*axis-aligned box")
+                    self.assertEqual(caught[1].filename, __file__)
+                    self.assertEqual(remeshed, {shape})
+                    self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
+                    self.assertIsNone(builder.shape_source[shape])
+                    np.testing.assert_allclose(builder.shape_scale[shape], [2.0, 3.0, 4.0])
+                    np.testing.assert_allclose(builder.shape_transform[shape], wp.transform_identity())
 
     def test_mesh_approximation_convex_decomposition_preserves_visual_properties(self):
         builder = ModelBuilder()
@@ -2617,6 +2954,60 @@ class TestModelMesh(unittest.TestCase):
                         if b >= 0:
                             self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
 
+    def test_body_collision_filter_pair(self):
+        """Verify a body filter pair filters both bodies' shapes, including later ones, across copies and collapse."""
+
+        def robot():
+            b = ModelBuilder()
+            body_a = b.add_link()
+            b.add_shape_sphere(body_a, radius=0.1)  # shape 0
+            body_b = b.add_link()
+            b.add_body_collision_filter_pair(body_a, body_b)
+            b.add_shape_sphere(body_b, radius=0.1)  # shape 1
+            opt_out = ModelBuilder.ShapeConfig(collision_filter_parent=False)
+            b.add_shape_box(body_b, hx=0.1, hy=0.1, hz=0.1, cfg=opt_out)  # shape 2
+            b.add_shape_sphere(b.add_link(), radius=0.1)  # shape 3 on body C
+            return b
+
+        single = robot()
+        single.add_shape_sphere(0, radius=0.1)
+        self.assertEqual(set(single.shape_collision_filter_pairs), {(0, 1), (1, 4)})
+
+        for method in ("add_builder", "add_world", "replicate"):
+            with self.subTest(method=method):
+                scene = ModelBuilder()
+                if method == "replicate":
+                    scene.replicate(robot(), 2)
+                else:
+                    for _ in range(2):
+                        getattr(scene, method)(robot())
+                scene.add_shape_sphere(3, radius=0.1)
+                self.assertEqual(set(scene.shape_collision_filter_pairs), {(0, 1), (4, 5), (5, 8)})
+
+        with self.subTest(collapse="C into B"):
+            builder = robot()
+            joints = [
+                builder.add_joint_free(0),
+                builder.add_joint_revolute(0, 1, collision_filter_parent=False),
+                builder.add_joint_fixed(1, 2),
+            ]
+            builder.add_articulation(joints)
+            builder.collapse_fixed_joints()
+            builder.add_shape_sphere(0, radius=0.1)
+            self.assertEqual(set(builder.shape_collision_filter_pairs), {(0, 1), (1, 3), (0, 3), (1, 4), (3, 4)})
+
+        with self.subTest(collapse="A into world"):
+            builder = robot()
+            builder.add_articulation([builder.add_joint_fixed(-1, 0), builder.add_joint_free(1)])
+            builder.add_articulation([builder.add_joint_free(2)])
+            builder.collapse_fixed_joints()
+            builder.add_shape_sphere(0, radius=0.1)
+            self.assertEqual(set(builder.shape_collision_filter_pairs), {(0, 1)})
+
+        for body_a, body_b in ((0, 0), (0, 3), (-1, 0)):
+            with self.subTest(invalid=(body_a, body_b)), self.assertRaises(ValueError):
+                robot().add_body_collision_filter_pair(body_a, body_b)
+
     def test_validate_structure_invalid_shape_body(self):
         """Test that _validate_structure catches invalid shape_body references."""
         builder = ModelBuilder()
@@ -2634,6 +3025,29 @@ class TestModelMesh(unittest.TestCase):
         self.assertIn("shape_body", error_msg)
         self.assertIn("test_shape", error_msg)
         self.assertIn("999", error_msg)
+
+    def test_validate_structure_invalid_shape_material_id(self):
+        """Reject shape_material_id entries that are neither -1 nor an ID returned by add_material()."""
+        for material_count in (0, 1):
+            for material_id in (material_count, -2):
+                with self.subTest(material_count=material_count, material_id=material_id):
+                    builder = ModelBuilder()
+                    for i in range(material_count):
+                        builder.add_material(f"material_{i}")
+                    builder.add_shape_sphere(body=-1, radius=0.1, label="test_shape")
+                    builder.shape_material_id[0] = material_id
+
+                    with self.assertRaisesRegex(
+                        ValueError, rf"shape_material_id: shape 0 \('test_shape'\) references material {material_id}"
+                    ):
+                        builder.finalize(device="cpu")
+
+        builder = ModelBuilder()
+        material = builder.add_material("material_0")
+        builder.add_shape_sphere(body=-1, radius=0.1)
+        builder.add_shape_sphere(body=-1, radius=0.1)
+        builder.shape_material_id[:] = [material, -1]
+        np.testing.assert_array_equal(builder.finalize(device="cpu").shape_material_id.numpy(), [material, -1])
 
     def test_validate_structure_rejects_invalid_particle_topology(self):
         """Reject out-of-range particle references in every topology array."""
@@ -3009,11 +3423,13 @@ class TestModelJoints(unittest.TestCase):
             np.array(expected_joint_q),
             tol=1.0e-6,
         )
+        assert_np_equal(np.array(builder.joint_target_q), np.array(builder.joint_q), tol=1.0e-6)
 
         model = builder.finalize()
         state = model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         assert_np_equal(state.body_q.numpy()[child], np.array(child_body_xform), tol=1.0e-5)
+        assert_np_equal(model.control().joint_target_q.numpy(), model.joint_q.numpy(), tol=1.0e-6)
 
     def test_joint_target_q_qd_shape_with_free_and_ball_joints(self):
         """Match position targets to coordinates and velocity targets to DOFs.
@@ -3151,9 +3567,7 @@ class TestModelJoints(unittest.TestCase):
         self.assertEqual(builder.joint_count, count_before)
 
     def test_collapse_parallel_joints_with_fixed_ordering(self):
-        """Parallel joints between one body pair survive collapse regardless of which
-        joint comes first; a fixed joint among them still merges the pair, and the
-        surviving non-fixed joint is remapped onto the merged body."""
+        """Keep both parallel joints and distinct bodies in either insertion order."""
         for order in ("fixed_first", "fixed_second", "fixed_kept_first"):
             with self.subTest(order=order):
                 builder = newton.ModelBuilder()
@@ -3169,23 +3583,17 @@ class TestModelJoints(unittest.TestCase):
                     builder.add_joint_fixed(parent=p, child=c, label="fix")
                     with self.assertWarnsRegex(UserWarning, "undefined semantics"):
                         builder.add_joint_ball(parent=p, child=c, label="ball")
-                keep = ["fix"] if order == "fixed_kept_first" else []
-                # "fix" parallels the child's free joint, so it is a FIXED loop-closing joint.
-                with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('fix'\)"):
-                    builder.collapse_fixed_joints(joints_to_keep=keep)
-                labels = list(builder.joint_label)
-                # add_body() gives each body a free joint; only assert on ours.
                 if order == "fixed_kept_first":
-                    # Nothing merged: both parallel joints survive.
-                    self.assertIn("fix", labels)
-                    self.assertIn("ball", labels)
-                    self.assertEqual(builder.body_count, 2)
+                    builder.collapse_fixed_joints(joints_to_keep=["fix"])
                 else:
-                    # The fixed pair merged (or the redundant fixed loop joint dropped);
-                    # the ball joint survives with valid endpoints.
-                    self.assertIn("ball", labels)
-                for j in range(builder.joint_count):
-                    self.assertLess(builder.joint_child[j], builder.body_count)
+                    with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('fix'\)"):
+                        builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+                self.assertEqual(model.body_label, ["parent", "child"])
+                for label in ("fix", "ball"):
+                    joint = model.joint_label.index(label)
+                    self.assertEqual(model.joint_parent.numpy()[joint], p)
+                    self.assertEqual(model.joint_child.numpy()[joint], c)
 
     def test_collapse_reindexes_bodies_in_original_order(self):
         """Retained bodies keep their original relative order after collapse, so an
@@ -3595,7 +4003,6 @@ class TestModelJoints(unittest.TestCase):
         self.assertEqual(builder.shape_count, 0)
         self.assertEqual(builder.joint_count, 5)
         self.assertEqual(builder.articulation_count, 3)
-        self.assertEqual(builder._equality_constraint_count, 0)
         self.assertEqual(builder.joint_dof_count, 10)
         self.assertEqual(builder.joint_coord_count, 11)
         self.assertEqual(builder.joint_constraint_count, 20)
@@ -3798,6 +4205,191 @@ class TestModelJoints(unittest.TestCase):
         loop_i = builder.joint_label.index("loop_b2_b1")
         self.assertEqual(builder.joint_parent[loop_i], builder.body_label.index("b2"))
         self.assertEqual(builder.joint_child[loop_i], builder.body_label.index("b0"))
+
+    def test_collapse_preserves_world_fixed_loop_child(self):
+        """Keep a loop's fixed support regardless of which articulation is visited first."""
+        for labels in (["bar", "wrist"], ["wrist", "bar"]):
+            with self.subTest(labels=labels):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                bar, wrist = bodies["bar"], bodies["wrist"]
+                hand = builder.add_link(label="hand", mass=1.0, inertia=inertia)
+                builder.add_articulation([builder.add_joint_fixed(-1, bar, label="support")])
+                free = builder.add_joint_free(wrist)
+                offset = wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity())
+                fixed = builder.add_joint_fixed(wrist, hand, parent_xform=offset)
+                builder.add_articulation([free, fixed])
+                builder.add_joint_ball(hand, bar, label="grip", enabled=False)
+
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, labels)
+                grip = model.joint_label.index("grip")
+                self.assertEqual(model.joint_parent.numpy()[grip], wrist)
+                self.assertEqual(model.joint_child.numpy()[grip], bar)
+                self.assertFalse(model.joint_enabled.numpy()[grip])
+                np.testing.assert_allclose(model.joint_X_p.numpy()[grip], np.asarray(offset), atol=1e-6)
+
+    def test_collapse_kept_weld_preserves_world_mount(self):
+        """Keep the support's world mount even when a retained weld reaches it first."""
+        for labels in (["hand", "support"], ["support", "hand"]):
+            with self.subTest(labels=labels):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                hand, support = bodies["hand"], bodies["support"]
+                builder.add_articulation([builder.add_joint_free(hand, label="free")])
+                builder.add_articulation([builder.add_joint_fixed(-1, support, label="mount")])
+                builder.add_joint_fixed(hand, support, label="weld")
+
+                builder.collapse_fixed_joints(joints_to_keep=["weld"])
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, labels)
+                self.assertEqual(model.joint_label, ["free", "mount", "weld"])
+                np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, -1, hand])
+                np.testing.assert_array_equal(model.joint_child.numpy(), [hand, support, support])
+
+    def test_collapse_prefers_articulated_joint_over_earlier_weld(self):
+        """Keep the articulated hinge in either creation order with a parallel loop weld."""
+        for weld_first in (True, False):
+            with self.subTest(weld_first=weld_first):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                hand, base, link = (
+                    builder.add_link(label=label, mass=1.0, inertia=inertia) for label in ("hand", "base", "link")
+                )
+                builder.add_articulation([builder.add_joint_free(hand, label="hand_free")])
+                builder.add_joint_ball(hand, link, enabled=False, label="grip")
+                with self.assertWarnsRegex(UserWarning, "undefined semantics"):
+                    if weld_first:
+                        builder.add_joint_fixed(base, link, label="weld")
+                    free = builder.add_joint_free(base, label="free")
+                    hinge = builder.add_joint_revolute(base, link, label="hinge")
+                    if not weld_first:
+                        builder.add_joint_fixed(base, link, label="weld")
+                builder.add_articulation([free, hinge])
+
+                with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('weld'\)"):
+                    builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, ["hand", "base", "link"])
+                self.assertEqual(model.joint_label, ["hand_free", "grip", "free", "hinge"])
+                np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, hand, -1, base])
+                np.testing.assert_array_equal(model.joint_child.numpy(), [hand, link, base, link])
+                self.assertFalse(model.joint_enabled.numpy()[1])
+
+    def test_collapse_preserves_standalone_world_joint(self):
+        """Enter the hinge chain through its standalone free joint before either closing weld."""
+        for weld_to_world, keep in ((False, False), (True, False), (True, True)):
+            for labels in (["root", "link", "tip"], ["tip", "link", "root"]):
+                with self.subTest(weld_to_world=weld_to_world, keep=keep, labels=labels):
+                    builder = ModelBuilder()
+                    inertia = wp.mat33(np.eye(3))
+                    bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                    root, link, tip = bodies["root"], bodies["link"], bodies["tip"]
+                    builder.add_joint_free(root)
+                    builder.add_articulation(
+                        [builder.add_joint_revolute(root, link), builder.add_joint_revolute(link, tip)]
+                    )
+                    parent, child = (-1, tip) if weld_to_world else (tip, root)
+                    weld = builder.add_joint_fixed(parent, child, label="weld")
+
+                    if keep:
+                        result = builder.collapse_fixed_joints(joints_to_keep=["weld"])
+                        self.assertEqual(builder.joint_label[result["joint_remap"][weld]], "weld")
+                    else:
+                        with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('weld'\)"):
+                            builder.collapse_fixed_joints()
+                    model = builder.finalize(device="cpu")
+
+                    self.assertEqual(model.body_label, labels)
+                    expected = [(-1, root), (root, link), (link, tip)]
+                    if keep:
+                        expected.append((parent, child))
+                    np.testing.assert_array_equal(
+                        np.column_stack((model.joint_parent.numpy(), model.joint_child.numpy())), expected
+                    )
+
+    def test_collapse_enters_closed_chain_through_deferred_joint(self):
+        """Enter a closed chain connected to the base only by a deferred ball joint."""
+        for parent, child, keep in (("base", "root", False), ("root", "base", True), ("base", "link", False)):
+            with self.subTest(parent=parent, child=child, keep=keep):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                # Put the tip first so that body order alone cannot identify the root.
+                labels = ["base", "tip", "link", "root"]
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                base, root, link, tip = bodies["base"], bodies["root"], bodies["link"], bodies["tip"]
+                builder.add_articulation([builder.add_joint_free(base)])
+                builder.add_articulation(
+                    [builder.add_joint_revolute(root, link), builder.add_joint_revolute(link, tip)]
+                )
+                builder.add_joint_ball(bodies[parent], bodies[child])
+                weld = builder.add_joint_fixed(tip, root, label="weld")
+
+                result = builder.collapse_fixed_joints(joints_to_keep=[weld] if keep else [])
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, labels)
+                self.assertEqual(weld in result["joint_remap"], keep)
+                expected = [(-1, base), (root, link), (link, tip), (bodies[parent], bodies[child])]
+                if keep:
+                    expected.append((tip, root))
+                np.testing.assert_array_equal(
+                    np.column_stack((model.joint_parent.numpy(), model.joint_child.numpy())), expected
+                )
+
+    def test_collapse_preserves_loop_to_articulation_root(self):
+        """Preserve a world-fixed loop child that serves only as an articulation parent."""
+        for labels in (["support", "wrist"], ["wrist", "support"]):
+            with self.subTest(labels=labels):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                support, wrist = bodies["support"], bodies["wrist"]
+                link = builder.add_link(label="link", mass=1.0, inertia=inertia)
+                builder.add_joint_fixed(-1, support)
+                builder.add_articulation([builder.add_joint_revolute(support, link)])
+                builder.add_articulation([builder.add_joint_free(wrist)])
+                builder.add_joint_ball(wrist, support)
+
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, [*labels, "link"])
+                np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, support, -1, wrist])
+                np.testing.assert_array_equal(model.joint_child.numpy(), [support, link, wrist, support])
+
+    def test_collapse_keeps_loop_endpoints_distinct(self):
+        """Collapse the intermediate link without turning a loop into a self-joint."""
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                base, support, spacer, link = (
+                    builder.add_link(label=label, mass=1.0, inertia=inertia)
+                    for label in ("base", "support", "spacer", "link")
+                )
+                free = builder.add_joint_free(base)
+                hinge = builder.add_joint_revolute(support, link)
+                builder.add_articulation([free, hinge])
+                builder.add_joint_fixed(base, spacer)
+                builder.add_joint_fixed(spacer, support, label="mount")
+                parent, child = (support, base) if reverse else (base, support)
+                builder.add_joint_ball(parent, child, label="loop")
+
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, ["base", "support", "link"])
+                mount = model.joint_label.index("mount")
+                loop = model.joint_label.index("loop")
+                np.testing.assert_array_equal(model.joint_parent.numpy()[[mount, loop]], [base, parent])
+                np.testing.assert_array_equal(model.joint_child.numpy()[[mount, loop]], [support, child])
 
     def test_articulation_validation_contiguous(self):
         """Test that articulation requires contiguous joint indices"""
@@ -4003,8 +4595,6 @@ class TestModelJoints(unittest.TestCase):
         parent = builder.add_link()
         child = builder.add_link()
 
-        # World-root joints are intentionally allowed without articulation
-        # metadata, so use a non-root joint to exercise orphan validation.
         builder.add_joint_revolute(parent=parent, child=child, label="orphan_joint")
 
         # finalize() should raise ValueError about orphan joints
@@ -4014,16 +4604,29 @@ class TestModelJoints(unittest.TestCase):
         self.assertIn("not belonging to any articulation", str(context.exception))
         self.assertIn("orphan_joint", str(context.exception))
 
-    def test_articulation_validation_allows_standalone_world_root(self):
-        """Test that a standalone world-root joint does not require an articulation."""
+    def test_articulation_validation_rejects_standalone_world_root(self):
+        """Test that a world-root joint outside any articulation is rejected."""
         builder = ModelBuilder()
         body = builder.add_link()
-        joint = builder.add_joint_fixed(parent=-1, child=body, label="standalone_root")
+        builder.add_joint_fixed(parent=-1, child=body, label="standalone_root")
 
-        model = builder.finalize()
+        with self.assertRaises(ValueError) as context:
+            builder.finalize()
 
-        self.assertEqual(model.articulation_count, 0)
-        self.assertEqual(model.joint_articulation.numpy()[joint], -1)
+        self.assertIn("not belonging to any articulation", str(context.exception))
+        self.assertIn("standalone_root", str(context.exception))
+
+    def test_articulation_validation_world_chain_rejected(self):
+        """A two-link chain to world without an articulation is rejected."""
+        builder = newton.ModelBuilder()
+        link_a = builder.add_link()
+        link_b = builder.add_link()
+        builder.add_joint_revolute(parent=-1, child=link_a, label="root_joint")
+        builder.add_joint_revolute(parent=link_a, child=link_b, label="elbow_joint")
+
+        with self.assertRaises(ValueError) as context:
+            builder.finalize()
+        self.assertIn("not belonging to any articulation", str(context.exception))
 
     def test_articulation_validation_multiple_orphan_joints(self):
         """Test error message shows multiple orphan joints."""
@@ -4306,7 +4909,9 @@ class TestModelJoints(unittest.TestCase):
                     builder.add_articulation([reference])
                 if membership == "follower":
                     builder.add_articulation([follower])
-                model = builder.finalize(device="cpu")
+                # Joints outside articulations are rejected by default; this test only
+                # checks that mimic metadata survives finalize.
+                model = builder.finalize(device="cpu", skip_validation_joints=True)
                 np.testing.assert_array_equal(model.joint_mimic_joint.numpy(), [-1, reference])
 
     def test_joint_mimic_validates_dimensions(self):

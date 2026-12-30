@@ -14,9 +14,9 @@ Newton's coupled-solver framework lets one simulation step be split across
 multiple solver backends while those backends still exchange forces, poses, and
 constraint information through a shared :class:`Model`. This is useful when a
 scene combines material models or algorithms that are best handled by different
-solvers: for example a MuJoCo or Kamino rigid mechanism coupled to VBD cloth,
-XPBD particles coupled to MPM material, or rigid bodies connected to particles
-through an ADMM constraint.
+solvers: for example a MuJoCo, Kamino, or Steel rigid mechanism coupled to VBD
+cloth, XPBD particles coupled to MPM material, or rigid bodies connected to
+particles through an ADMM constraint.
 
 The framework is exposed as an experimental namespace rather than as flat
 symbols on :mod:`newton.solvers`. Import the coupled solver types directly from
@@ -208,7 +208,9 @@ A proxy pair is declared with
 source endpoints. ``proxy_bodies`` and ``proxy_particles`` name the
 corresponding destination endpoints. If a proxy list is ``None``, the source
 indices are reused in the destination view. ``mass_scale`` scales proxy body
-mass/inertia and proxy particle mass in that destination view.
+mass/inertia and proxy particle mass in that destination view. Proxy bodies
+have a :attr:`~newton.Model.body_gravity_scale` of ``1`` in that view, since
+the coupler removes the gravity the destination reports for them.
 ``proxy_relaxation`` blends harvested feedback with the previously lagged
 feedback buffer after each destination solve. Values below ``1`` underrelax the
 update, ``1`` keeps the harvested feedback unchanged, and values above ``1``
@@ -334,17 +336,19 @@ ADMM detects cross-entry contacts with its own collision pipeline. Set
 ``Config.contact_reduction_hashtable_size_factor`` to scale its contact-reduction
 hash table independently. Both default to ``None``, preserving the collision
 pipeline defaults. When rigid contact matching is ``"latest"`` or ``"sticky"``,
-the triangle-pair capacity must be less than ``2**20``. Larger capacities are
-allowed with matching disabled. Increase the hash table size factor when
-contact reduction needs more storage while retaining contact matching.
+an explicit ``Config.contact_max_triangle_pairs`` must be less than ``2**20``.
+Leave it at ``None`` to use the collision pipeline's automatic capacity
+estimate, which can exceed that value. Larger explicit capacities are allowed
+with matching disabled. Increase the hash table size factor when contact
+reduction needs more storage while retaining contact matching.
 
 When ``gamma`` is positive, the coupler scales owned body and particle masses in
 each entry ``ModelView``, asks sub-solvers to refresh model-derived caches, and
 shifts entry input velocities toward the previous ADMM iterate. Endpoint
 effective mass uses solver hooks when available and model fallbacks otherwise.
 This keeps the implementation compatible with solvers that can provide an
-articulated mass estimate, such as MuJoCo Warp, while still allowing simpler
-solvers to participate.
+articulated mass estimate, such as MuJoCo Warp and Steel, while still allowing
+simpler solvers to participate.
 
 Choosing Proxy or ADMM Coupling
 -------------------------------
